@@ -12,6 +12,7 @@ DEFAULT_CONFIG = {
     "point_interval": 0.1,
     "jitter_meters": 1.0,
     "midpoint_probability": 0,
+    "lateral_offset_meters": 4.0,
     "random_walk": {
         "speed_ms": 3.0,
         "direction_change_stddev": 5.0,

@@ -1,34 +1,7 @@
-# Python
-__pycache__/
-*.py[cod]
-*.egg-info/
-dist/
-build/
-*.egg
-venv/
 .venv/
-env/
-
-# IDE
-.vscode/
-.idea/
-*.swp
-*.swo
-*~
-
-# OS
+__pycache__/
+*.pyc
 .DS_Store
-Thumbs.db
-
-# Project
-routes/*.json
-!routes/sample.json
 config.json
-*.zip
-pymobiledevice3-*/
-
-# Claude Code
-.claude/
-
-# Misc
-1.txt
+configs/
+routes/

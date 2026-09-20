@@ -1,1 +1,0 @@
-# GeoPilot UI widgets
