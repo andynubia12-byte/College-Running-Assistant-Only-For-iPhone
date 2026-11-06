@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """配置管理模块"""
 
+import copy
 import json
 from pathlib import Path
 
@@ -37,7 +38,7 @@ def load_config():
             cfg = json.load(f)
         return cfg
     CONFIG_FILE.write_text(json.dumps(DEFAULT_CONFIG, indent=4, ensure_ascii=False), encoding="utf-8")
-    return DEFAULT_CONFIG.copy()
+    return copy.deepcopy(DEFAULT_CONFIG)
 
 
 def save_config(cfg):

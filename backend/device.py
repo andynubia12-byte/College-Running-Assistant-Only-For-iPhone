@@ -1,7 +1,10 @@
 #!/usr/bin/env python3
 """设备连接和管理模块 (macOS — 通过 start-tunnel RSD)"""
 
+import asyncio
 import json
+import os
+import signal
 import subprocess
 import sys
 import time
@@ -62,11 +65,19 @@ async def list_devices_with_info():
 # ==================== 自动启动隧道（平台自适应） ====================
 
 _tunnel_process = None
+_tunnel_address = None
+
+
+def get_tunnel_address():
+    """返回当前隧道 (host, port)，未建立时为 None"""
+    return _tunnel_address
 
 
 async def _auto_start_tunnel_macos(udid=None):
     """macOS: 通过系统 usbmuxd + start-tunnel 建立 RSD 隧道。"""
-    global _tunnel_process
+    global _tunnel_process, _tunnel_address
+
+    stop_tunnel()  # 重复运行时先清掉旧隧道
 
     if udid is None:
         devices = await list_devices_with_info()
@@ -86,24 +97,29 @@ async def _auto_start_tunnel_macos(udid=None):
     ]
 
     _tunnel_process = subprocess.Popen(
-        cmd, stdout=subprocess.PIPE, text=True,
+        cmd, stdout=subprocess.PIPE, text=True, start_new_session=True,
     )
 
-    line = _tunnel_process.stdout.readline().strip()
-    parts = line.split()
-    if len(parts) == 2:
-        try:
-            host, port = parts[0], int(parts[1])
-        except ValueError:
+    try:
+        line = (await asyncio.to_thread(_tunnel_process.stdout.readline)).strip()
+        parts = line.split()
+        if len(parts) == 2:
+            try:
+                host, port = parts[0], int(parts[1])
+            except ValueError:
+                raise RuntimeError(f"start-tunnel 输出异常: {line!r}")
+        elif _tunnel_process.poll() is not None:
+            raise RuntimeError(
+                f"start-tunnel 已退出 (code={_tunnel_process.returncode})，"
+                "请确认 sudo 密码正确且设备已通过 USB 连接"
+            )
+        else:
             raise RuntimeError(f"start-tunnel 输出异常: {line!r}")
-    elif _tunnel_process.poll() is not None:
-        raise RuntimeError(
-            f"start-tunnel 已退出 (code={_tunnel_process.returncode})，"
-            "请确认 sudo 密码正确且设备已通过 USB 连接"
-        )
-    else:
-        raise RuntimeError(f"start-tunnel 输出异常: {line!r}")
+    except Exception:
+        stop_tunnel()
+        raise
 
+    _tunnel_address = (host, port)
     print(f"[INFO] 隧道已建立: {host}:{port}")
     return host, port
 
@@ -165,18 +181,46 @@ async def auto_start_tunnel(udid=None):
 
 
 def stop_tunnel():
-    """停止自动启动的隧道进程"""
-    global _tunnel_process
+    """停止自动启动的隧道进程（连同 sudo 下的特权子进程一起结束）"""
+    global _tunnel_process, _tunnel_address
     if _tunnel_process:
         try:
-            _tunnel_process.terminate()
+            os.killpg(os.getpgid(_tunnel_process.pid), signal.SIGTERM)
             _tunnel_process.wait(timeout=3)
         except Exception:
-            _tunnel_process.kill()
+            try:
+                os.killpg(os.getpgid(_tunnel_process.pid), signal.SIGKILL)
+            except Exception:
+                pass
+        try:
+            _tunnel_process.stdout.close()
+        except Exception:
+            pass
         _tunnel_process = None
+    _tunnel_address = None
 
 
 # ==================== RSD 连接 ====================
+
+
+def parse_rsd(value):
+    """
+    解析 --rsd 字符串，返回 (host, port)。
+    支持 "host:port" / "[ipv6]:port" / "host port" / 纯端口。
+    """
+    s = (value or "").strip()
+    if not s:
+        return "127.0.0.1", None
+    if " " in s:
+        host, port = s.rsplit(" ", 1)
+        return host.strip("[]"), int(port)
+    if s.startswith("[") and "]:" in s:
+        i = s.index("]")
+        return s[1:i], int(s[i + 2:])
+    if ":" in s and s.count(":") == 1:
+        host, port = s.rsplit(":", 1)
+        return host, int(port)
+    return "127.0.0.1", int(s)
 
 
 async def connect_via_rsd(host="127.0.0.1", port=None, udid=None):

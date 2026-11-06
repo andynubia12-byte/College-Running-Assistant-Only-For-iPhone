@@ -1,6 +1,6 @@
-# GeoPilot — iOS 虚拟定位 CLI 工具 (macOS)
+# GeoPilot — iOS 虚拟定位工具 (macOS)
 
-模拟 GPS 定位，用于校园跑等场景。
+模拟 GPS 定位，用于校园跑等场景。提供本地 Web 界面和 CLI。
 
 ## 系统要求
 
@@ -14,19 +14,28 @@
 # 1. 创建虚拟环境
 python3 -m venv .venv
 source .venv/bin/activate
-pip install pymobiledevice3
+pip install -r requirements.txt
 
-# 2. 查看已连接设备
-python main.py --list-devices
+# 2. 启动（1 = TUI 终端菜单，2 = GUI 浏览器界面）
+./run.sh
+# 或直接指定：./run.sh 1  /  ./run.sh 2
 
-# 3. 启动 RSD 隧道（新终端，需要 sudo）
-sudo python -m pymobiledevice3 remote start-tunnel --udid <UDID> --protocol tcp --script-mode
-
-# 4. 运行虚拟定位
-python main.py --mode pace --rsd <HOST>:<PORT>
+# 3. GUI：浏览器中点击「连接设备」→ 配置模式 → 开始
+#    TUI：按菜单提示操作（隧道需要 sudo 密码，会在此终端提示）
 ```
 
-## 用法
+## GUI（Web 界面）
+
+- **设备**：扫描/连接 iPhone、隧道状态、开发者模式检查与激活、日志
+- **配速跑道**：配速/时长/抖动/横向偏移，跑道预览
+- **随机游走**：速度/时长/方向变化，矩形预览
+- **路线播放**：routes/ 路线列表、圈数、GPX 导入
+- **校准场地**：链式四角校准（左上 → 右上 → 右下 → 左下），可用浏览器定位作为基准；看手机地图把蓝点挪到角上即可
+- **场地预设**：configs/ 预设的加载/保存/删除
+
+服务只监听 `127.0.0.1`。`./run.sh 2` 使用端口 **8876**，可通过 `GEOPILOT_PORT=8877 ./run.sh 2` 覆盖。直接运行 `main.py --web` 的默认端口仍为 8765，可用 `--port` 修改。
+
+## TUI / CLI 用法
 
 ```
 python main.py [选项]
@@ -46,6 +55,10 @@ python main.py [选项]
   --udid, -u UDID       目标设备 UDID
   --devmode             检查/激活开发者模式
   --list-devices        列出 USB 连接的 iOS 设备
+  --web                 启动本地 Web 界面
+  --port PORT           Web 端口（默认 8765）
+  --no-browser          启动 Web 时不自动开浏览器
+  --json                JSON 行输出（供脚本调用）
 ```
 
 ### 示例
@@ -55,30 +68,35 @@ python main.py [选项]
 python main.py
 
 # 配速跑道（需先在 config.json 中配置矩形坐标）
-python main.py -m pace --rsd 49151
+python main.py -m pace
 
 # 播放预设路线
-python main.py -m route -r jxufe --loop 5 --rsd 49151
+python main.py -m route -r jxufe --loop 5
 
 # 随机游走，10 分钟
-python main.py -m random_walk -d 600 --rsd 49151
+python main.py -m random_walk -d 600
 
 # 检查开发者模式
-python main.py --devmode --rsd 49151
+python main.py --devmode
 ```
+
+不指定 `--rsd` 时会自动通过 `sudo start-tunnel` 建立隧道，密码提示会出现在终端。
 
 ### 停止运行
 
-按 `Ctrl+C` 停止。如安装了 `pynput`，也可按 `F12` 停止。
+Web 界面点「停止」；CLI 按 `Ctrl+C`（如安装了 `pynput` 也可按 `F12`）。停止时会自动清除虚拟定位。
 
 ## 项目结构
 
 ```
-├── main.py                 # CLI 入口
-├── config.json             # 配置文件
+├── main.py                 # 入口（CLI / --web）
+├── web/                    # 前端单页（零构建 HTML/CSS/JS）
+├── config.json             # 配置文件（含 last_location）
 ├── configs/                # 场地预设
 ├── routes/                 # 路线文件
 ├── backend/
+│   ├── runner.py           # 统一运行核心（CLI/Web 共用）+ 四角校准会话
+│   ├── api.py              # FastAPI 本地服务 + SSE
 │   ├── device.py           # 设备连接（RSD via start-tunnel）
 │   ├── device_models.py    # 设备型号映射表
 │   ├── localization.py     # DVT LocationSimulation 虚拟定位
@@ -93,6 +111,7 @@ python main.py --devmode --rsd 49151
 | 包 | 用途 |
 |---|---|
 | pymobiledevice3 | iOS 设备通信（RSD, DVT, LocationSimulation） |
+| fastapi + uvicorn | 本地 Web 服务与 SSE |
 
 ## 许可
 

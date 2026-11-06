@@ -8,21 +8,15 @@ import argparse
 import asyncio
 import atexit
 import math
-import os
-import random
 import sys
-import time
-from pathlib import Path
 
 from backend.config import load_config, save_config, CONFIG_FILE, CONFIGS_DIR, load_config_preset, list_config_presets
-from backend.routes import list_routes, load_route, ROUTES_DIR
-from backend.device import discover_and_connect, format_device_info, check_developer_mode, \
-    reveal_developer_mode_option, enable_developer_mode, list_devices_with_info, stop_tunnel
-from backend.modes import gen_route, gen_random_walk, gen_pace, parse_rectangle, METERS_PER_DEG_LAT
-from backend.localization import DeviceLocalizer
+from backend.routes import list_routes, ROUTES_DIR
+from backend.device import check_developer_mode, \
+    reveal_developer_mode_option, enable_developer_mode, list_devices_with_info, stop_tunnel, parse_rsd
+from backend.modes import METERS_PER_DEG_LAT
+from backend.runner import Runner
 
-stop_requested = False
-json_mode = False
 _json_lock = None
 
 
@@ -37,17 +31,16 @@ def _json_out(obj):
         print(line, flush=True)
 
 
-async def _stdin_reader():
-    """后台读取 stdin，收到 stop 时设置停止标志。"""
-    global stop_requested
-    loop = asyncio.get_event_loop()
-    while not stop_requested:
+async def _stdin_reader(runner):
+    """后台读取 stdin，收到 stop 时停止运行。"""
+    loop = asyncio.get_running_loop()
+    while True:
         try:
             line = await loop.run_in_executor(None, sys.stdin.readline)
             if not line:
                 break
             if line.strip() == "stop":
-                stop_requested = True
+                runner.request_stop()
                 break
         except Exception:
             break
@@ -57,209 +50,108 @@ async def _stdin_reader():
 
 
 async def cli_connect(udid=None, rsd_host="127.0.0.1", rsd_port=None):
-    """CLI 版设备连接：处理多设备选择、打印信息、保存 UDID"""
-    import json
-
-    device = await discover_and_connect(udid=udid, rsd_host=rsd_host, rsd_port=rsd_port)
-
-    info = format_device_info(device)
+    """CLI 版设备连接：打印信息、保存 UDID，返回 Runner"""
+    runner = Runner()
+    info = await runner.connect(udid=udid, rsd_host=rsd_host, rsd_port=rsd_port)
     print(f"[INFO] 已连接: {info['product_type']} (iOS {info['os_version']})")
-
-    # 保存 UDID
-    new_udid = info["udid"]
-    if CONFIG_FILE.exists():
-        with open(CONFIG_FILE, "r", encoding="utf-8") as f:
-            cfg = json.load(f)
-        cfg["last_udid"] = new_udid
-        with open(CONFIG_FILE, "w", encoding="utf-8") as f:
-            json.dump(cfg, f, indent=4, ensure_ascii=False)
-
-    return device
+    try:
+        cfg = load_config()
+        cfg["last_udid"] = info["udid"]
+        save_config(cfg)
+    except Exception:
+        pass
+    return runner
 
 
-# ==================== 三种运行模式 ====================
+# ==================== CLI 输出回调 ====================
 
 
-async def run_route(loc, route_data, config):
-    global stop_requested
+def make_cli_emit(mode, use_json=False):
+    """把 Runner 事件打印成原来的 CLI 输出"""
+    ctx = {"info": {}, "last_report": 0.0, "lap": 0}
 
-    coordinates = route_data["coordinates"]
-    loop_count = config.get("loop_count", 10)
-    point_interval = config.get("point_interval", 0.05)
-    jitter_meters = config.get("jitter_meters", 3.0)
-    midpoint_prob = config.get("midpoint_probability", 0.15)
+    def pace_of(dist, elapsed):
+        return (elapsed / 60) / (dist / 1000) if dist > 0 else 0.0
 
-    total = len(coordinates)
-    name = route_data.get("route_name", "unknown")
+    async def emit(event):
+        etype = event.get("type")
 
-    print(f"\n{'=' * 50}")
-    print(f"路线: {name}")
-    print(f"圈数: {loop_count}  |  点数: {total}")
-    print(f"间隔: {point_interval}s  |  抖动: +/-{jitter_meters}m")
-    print(f"中点概率: {midpoint_prob * 100:.0f}%")
-    print(f"{'=' * 50}\n")
-
-    tick = 0
-    t_start = time.time()
-
-    for lap in range(1, loop_count + 1):
-        if stop_requested:
-            break
-        print(f"[第 {lap}/{loop_count} 圈]")
-
-        for i in range(total):
-            if stop_requested:
-                break
-
-            insert_mid = False
-            if i < total - 1 and not (i == 0 or i == total - 2):
-                if random.random() < midpoint_prob:
-                    insert_mid = True
-
-            pt = coordinates[i]
-            from backend.modes import apply_jitter
-            lat, lng = apply_jitter(pt["lat"], pt["lng"], jitter_meters)
-            await loc.set(lat, lng)
-            tick += 1
-
-            if insert_mid:
-                await asyncio.sleep(point_interval * 0.5)
-                a, b = coordinates[i], coordinates[i + 1]
-                mlat, mlng = apply_jitter((a["lat"] + b["lat"]) / 2, (a["lng"] + b["lng"]) / 2, jitter_meters)
-                await loc.set(mlat, mlng)
-                tick += 1
-
-            await asyncio.sleep(point_interval)
-
-    elapsed = time.time() - t_start
-    print(f"\n[DONE] {tick} 次定位  |  耗时 {elapsed:.1f}s  |  速率 {tick / elapsed:.1f} Hz")
-
-
-async def run_random_walk(loc, config):
-    global stop_requested
-
-    rw = config["random_walk"]
-    bounds = parse_rectangle(rw["corners"])
-    speed_ms = rw["speed_ms"]
-    dir_stddev = rw["direction_change_stddev"]
-    duration = rw.get("duration_seconds", 600)
-    point_interval = config.get("point_interval", 0.05)
-    jitter_meters = config.get("jitter_meters", 3.0)
-    midpoint_prob = config.get("midpoint_probability", 0.15)
-
-    from backend.modes import random_position_in_bounds, step_position, apply_jitter
-
-    pos = random_position_in_bounds(bounds)
-    direction = random.uniform(0, 360)
-
-    print(f"\n{'=' * 50}")
-    print(f"模式: 随机游走 (random_walk)")
-    print(f"矩形: {bounds['min_lat']:.8f},{bounds['min_lng']:.8f} -> {bounds['max_lat']:.8f},{bounds['max_lng']:.8f}")
-    print(f"速度: {speed_ms:.1f} m/s ({speed_ms * 3.6:.1f} km/h)")
-    print(f"方向变化: +/-{dir_stddev:.0f}deg  |  间隔: {point_interval}s")
-    print(f"抖动: +/-{jitter_meters}m  |  中点概率: {midpoint_prob * 100:.0f}%")
-    print(f"持续: {duration}s ({duration / 60:.1f}min)")
-    print(f"{'=' * 50}\n")
-
-    tick = 0
-    total_dist = 0.0
-    t_start = time.time()
-    t_end = t_start + duration
-
-    while time.time() < t_end:
-        if stop_requested:
-            break
-
-        prev_pos = dict(pos)
-        pos, direction = step_position(pos, direction, speed_ms, point_interval, bounds)
-        direction += random.gauss(0, dir_stddev)
-        direction %= 360
-
-        total_dist += math.hypot(
-            (pos["lat"] - prev_pos["lat"]) * METERS_PER_DEG_LAT,
-            (pos["lng"] - prev_pos["lng"]) * METERS_PER_DEG_LAT * math.cos(math.radians(pos["lat"])),
-        )
-
-        insert_mid = random.random() < midpoint_prob
-        lat_j, lng_j = apply_jitter(pos["lat"], pos["lng"], jitter_meters)
-        await loc.set(lat_j, lng_j)
-        tick += 1
-
-        if insert_mid:
-            await asyncio.sleep(point_interval * 0.5)
-            mlat = (prev_pos["lat"] + pos["lat"]) / 2
-            mlng = (prev_pos["lng"] + pos["lng"]) / 2
-            mlat, mlng = apply_jitter(mlat, mlng, jitter_meters)
-            await loc.set(mlat, mlng)
-            tick += 1
-
-        if tick % max(1, int(10 / point_interval)) == 0:
-            elapsed = time.time() - t_start
-            print(f"  [{elapsed:.0f}s] {tick} ticks  |  {total_dist:.0f}m  |  "
-                  f"({pos['lat']:.8f}, {pos['lng']:.8f})")
-
-        await asyncio.sleep(point_interval)
-
-    elapsed = time.time() - t_start
-    print(f"\n[DONE] {tick} 次定位  |  {total_dist:.0f}m  |  耗时 {elapsed:.1f}s  |  速率 {tick / elapsed:.1f} Hz")
-
-
-async def run_pace(loc, config):
-    global stop_requested
-
-    gen = gen_pace(config, asyncio.Event())
-
-    # 读取 info yield
-    info = None
-    async for data, meta in gen:
-        if meta is not None:
-            info = meta
-            if json_mode:
-                _json_out({"type": "info", "mode": "pace", "data": info})
+        if etype == "info":
+            data = event.get("data") or {}
+            ctx["info"] = data
+            if use_json:
+                _json_out({"type": "info", "mode": mode, "data": data})
+                return
+            print(f"\n{'=' * 50}")
+            if mode == "route":
+                print(f"路线: {data.get('name', '?')}")
+                print(f"圈数: {data.get('loop_count')}  |  点数: {data.get('points')}")
+                print(f"间隔: {data.get('point_interval')}s")
+            elif mode == "random_walk":
+                b = data.get("bounds", {})
+                print("模式: 随机游走 (random_walk)")
+                print(f"矩形: {b.get('min_lat', 0):.8f},{b.get('min_lng', 0):.8f} -> "
+                      f"{b.get('max_lat', 0):.8f},{b.get('max_lng', 0):.8f}")
+                print(f"速度: {data.get('speed_ms', 0):.1f} m/s ({data.get('speed_ms', 0) * 3.6:.1f} km/h)")
+                print(f"方向变化: +/-{data.get('dir_stddev', 0):.0f}deg  |  间隔: {data.get('point_interval')}s")
+                print(f"持续: {data.get('duration')}s ({data.get('duration', 0) / 60:.1f}min)")
             else:
-                print(f"\n{'=' * 50}")
-                print(f"模式: 配速跑道 (pace)")
-                print(f"配速: {info['pace_min_per_km']:.1f} min/km ({info['speed_ms']:.1f} m/s)")
-                print(f"跑道: 直道{info['base_L']:.0f}m 半圆R{info['base_R']:.0f}m  |  边距{info['margin_m']:.0f}m")
-                print(f"总长: {info['duration']}s ({info['duration'] / 60:.1f}min)")
-                print(f"{'=' * 50}\n")
-        break
+                print("模式: 配速跑道 (pace)")
+                print(f"配速: {data.get('pace_min_per_km', 0):.1f} min/km ({data.get('speed_ms', 0):.1f} m/s)")
+                print(f"跑道: 直道{data.get('base_L', 0):.0f}m 半圆R{data.get('base_R', 0):.0f}m  |  "
+                      f"边距{data.get('margin_m', 0):.0f}m")
+                print(f"总长: {data.get('duration')}s ({data.get('duration', 0) / 60:.1f}min)")
+            print(f"{'=' * 50}\n")
 
-    t_start = time.time()
-    last_report_tick = 0
+        elif etype == "progress":
+            elapsed = event.get("elapsed", 0.0)
+            tick = event.get("tick", 0)
+            dist = event.get("dist", 0.0)
+            lat = event.get("lat")
+            lng = event.get("lng")
+            if use_json:
+                if elapsed - ctx["last_report"] >= 0.5:
+                    ctx["last_report"] = elapsed
+                    _json_out({"type": "progress", "tick": tick, "lat": lat, "lng": lng,
+                               "dist": dist, "elapsed": elapsed, "lap": event.get("lap")})
+                return
+            if mode == "route":
+                lap = event.get("lap")
+                if lap and lap != ctx["lap"]:
+                    ctx["lap"] = lap
+                    print(f"[第 {lap}/{ctx['info'].get('loop_count', '?')} 圈]")
+            elif mode == "random_walk":
+                if elapsed - ctx["last_report"] >= 10:
+                    ctx["last_report"] = elapsed
+                    print(f"  [{elapsed:.0f}s] {tick} ticks  |  {dist:.0f}m  |  ({lat:.8f}, {lng:.8f})")
+            elif elapsed - ctx["last_report"] >= 1:
+                ctx["last_report"] = elapsed
+                print(f"  [{elapsed:.0f}s] {tick} ticks  |  {dist:.0f}m  |  实际配速 {pace_of(dist, elapsed):.1f} min/km")
 
-    async for data, meta in gen:
-        if stop_requested:
-            break
-        if meta is not None:
-            if "done" in meta:
-                if json_mode:
-                    meta["elapsed"] = time.time() - t_start
-                    _json_out({"type": "done", "data": meta})
-                else:
-                    elapsed = meta["elapsed"]
-                    final_pace = (elapsed / 60) / (meta["total_dist"] / 1000) if meta["total_dist"] > 0 else 0
-                    print(f"\n[DONE] {meta['tick']} 次  |  {meta['total_dist']:.0f}m  |  实际配速 {final_pace:.1f} min/km")
-                break
-            continue
-        if data is None:
-            continue
-        lat, lng, tick, total_dist, step_dist, point_interval = data
-        await loc.set(lat, lng)
-        if json_mode:
-            if tick - last_report_tick >= max(1, int(0.5 / point_interval)):
-                last_report_tick = tick
-                elapsed = time.time() - t_start
-                _json_out({
-                    "type": "progress",
-                    "tick": tick, "lat": lat, "lng": lng,
-                    "dist": total_dist, "elapsed": elapsed,
-                })
-        elif tick % max(1, int(1.0 / point_interval)) == 0:
-            elapsed = time.time() - t_start
-            cur_pace = (elapsed / 60) / (total_dist / 1000) if total_dist > 0 else 0
-            print(f"  [{elapsed:.0f}s] {tick} ticks  |  {total_dist:.0f}m  |  实际配速 {cur_pace:.1f} min/km")
-        await asyncio.sleep(0)
+        elif etype == "done":
+            data = event.get("data") or {}
+            if use_json:
+                _json_out({"type": "done", "data": data})
+                return
+            elapsed = data.get("elapsed", 0.0)
+            tick = data.get("tick", 0)
+            dist = data.get("total_dist", 0.0)
+            rate = tick / elapsed if elapsed > 0 else 0.0
+            if mode == "pace":
+                print(f"\n[DONE] {tick} 次  |  {dist:.0f}m  |  实际配速 {pace_of(dist, elapsed):.1f} min/km")
+            elif mode == "random_walk":
+                print(f"\n[DONE] {tick} 次定位  |  {dist:.0f}m  |  耗时 {elapsed:.1f}s  |  速率 {rate:.1f} Hz")
+            else:
+                print(f"\n[DONE] {tick} 次定位  |  耗时 {elapsed:.1f}s  |  速率 {rate:.1f} Hz")
+
+        elif etype == "error":
+            msg = event.get("message", "未知错误")
+            if use_json:
+                _json_out({"type": "error", "message": msg})
+            else:
+                print(f"[ERROR] {msg}")
+
+    return emit
 
 
 # ==================== 交互式菜单 ====================
@@ -411,8 +303,8 @@ def select_route(route_arg=None):
 
 
 async def calibrate_corners(config, udid=None, rsd_host="127.0.0.1", rsd_port=None):
-    METERS_PER_DEG_LAT = 111320.0
-    rsd = await cli_connect(udid=udid, rsd_host=rsd_host, rsd_port=rsd_port)
+    runner = await cli_connect(udid=udid, rsd_host=rsd_host, rsd_port=rsd_port)
+    localizer = runner.localizer
 
     rw = config.get("random_walk", {})
     old = rw.get("corners")
@@ -426,48 +318,42 @@ async def calibrate_corners(config, udid=None, rsd_host="127.0.0.1", rsd_port=No
     labels = [("nw", "西北"), ("ne", "东北"), ("se", "东南"), ("sw", "西南")]
     step_m = 20.0
 
-    async with DeviceLocalizer(rsd) as localizer:
-        for key, label in labels:
-            pos = corners[key]
+    for key, label in labels:
+        pos = corners[key]
+        await localizer.set(pos["lat"], pos["lng"])
+
+        print(f"\n--- 校准 {label}角 ({key}) ---")
+        print(f"  步长: {step_m:.0f}m  |  W/S 南北 +/-  |  A/D 东西 +/-")
+        print(f"  +/- 调步长  |  Enter 确认  |  当前位置: {pos['lat']:.8f}, {pos['lng']:.8f}")
+
+        while True:
+            cmd = input("  > ").strip().lower()
+
+            if cmd == "":
+                corners[key] = {"lat": round(pos["lat"], 8), "lng": round(pos["lng"], 8)}
+                print(f"  已记录: {corners[key]['lat']:.8f}, {corners[key]['lng']:.8f}")
+                break
+
+            if cmd in ("w", "s"):
+                delta = step_m / METERS_PER_DEG_LAT * (1 if cmd == "w" else -1)
+                pos["lat"] += delta
+            elif cmd in ("d", "a"):
+                delta = step_m / (METERS_PER_DEG_LAT * math.cos(math.radians(pos["lat"])))
+                pos["lng"] += delta * (1 if cmd == "d" else -1)
+            elif cmd == "+":
+                step_m = min(step_m * 2, 100)
+            elif cmd == "-":
+                step_m = max(step_m / 2, 1)
+            elif cmd == "q":
+                print("  已取消校准")
+                await runner.close()
+                return
+            else:
+                print(f"  W=北 S=南 A=西 D=东  +=放大步长 -=缩小步长  Enter=确认")
+                continue
+
             await localizer.set(pos["lat"], pos["lng"])
-
-            print(f"\n--- 校准 {label}角 ({key}) ---")
-            print(f"  步长: {step_m:.0f}m  |  W/S 南北 +/-  |  A/D 东西 +/-")
-            print(f"  +/- 调步长  |  Enter 确认  |  当前位置: {pos['lat']:.8f}, {pos['lng']:.8f}")
-
-            while True:
-                cmd = input("  > ").strip().lower()
-
-                if cmd == "":
-                    corners[key] = {"lat": round(pos["lat"], 8), "lng": round(pos["lng"], 8)}
-                    print(f"  已记录: {corners[key]['lat']:.8f}, {corners[key]['lng']:.8f}")
-                    break
-
-                if cmd in ("w", "s"):
-                    delta = step_m / METERS_PER_DEG_LAT * (1 if cmd == "w" else -1)
-                    pos["lat"] += delta
-                elif cmd in ("d", "a"):
-                    delta = step_m / (METERS_PER_DEG_LAT * math.cos(math.radians(pos["lat"])))
-                    pos["lng"] += delta * (1 if cmd == "d" else -1)
-                elif cmd == "+":
-                    step_m = min(step_m * 2, 100)
-                elif cmd == "-":
-                    step_m = max(step_m / 2, 1)
-                elif cmd == "q":
-                    print("  已取消校准")
-                    await rsd.close()
-                    return
-                else:
-                    print(f"  W=北 S=南 A=西 D=东  +=放大步长 -=缩小步长  Enter=确认")
-                    continue
-
-                await localizer.set(pos["lat"], pos["lng"])
-                print(f"  ({pos['lat']:.8f}, {pos['lng']:.8f})  步长={step_m:.0f}m")
-
-    nw = corners["nw"]
-    se = corners["se"]
-    corners["ne"] = {"lat": nw["lat"], "lng": se["lng"]}
-    corners["sw"] = {"lat": se["lat"], "lng": nw["lng"]}
+            print(f"  ({pos['lat']:.8f}, {pos['lng']:.8f})  步长={step_m:.0f}m")
 
     rw["corners"] = corners
     config["random_walk"] = rw
@@ -477,26 +363,27 @@ async def calibrate_corners(config, udid=None, rsd_host="127.0.0.1", rsd_port=No
     print(f"  NE: {corners['ne']['lat']:.8f}, {corners['ne']['lng']:.8f}")
     print(f"  SE: {corners['se']['lat']:.8f}, {corners['se']['lng']:.8f}")
     print(f"  SW: {corners['sw']['lat']:.8f}, {corners['sw']['lng']:.8f}")
-    await rsd.close()
+    await runner.close()
 
 
 # ==================== 开发者模式 ====================
 
 
 async def handle_developer_mode(config, udid=None, rsd_host="127.0.0.1", rsd_port=None):
-    rsd = await cli_connect(udid=udid, rsd_host=rsd_host, rsd_port=rsd_port)
+    runner = await cli_connect(udid=udid, rsd_host=rsd_host, rsd_port=rsd_port)
+    rsd = runner.rsd
 
     try:
         status = await check_developer_mode(rsd)
     except Exception as e:
         print(f"[WARN] 无法查询开发者模式状态: {e}")
         print("  设备可能不支持此操作（iOS 15 及以下无此限制）")
-        await rsd.close()
+        await runner.close()
         return True
 
     if status:
         print("[OK] 开发者模式已开启，无需额外操作")
-        await rsd.close()
+        await runner.close()
         return True
 
     dev_info = rsd.peer_info.get("Properties", {})
@@ -519,7 +406,7 @@ async def handle_developer_mode(config, udid=None, rsd_host="127.0.0.1", rsd_por
         choice = input("请选择: ").strip().lower()
         if choice in ("q", "quit", ""):
             print("[SKIP] 跳过开发者模式设置")
-            await rsd.close()
+            await runner.close()
             return False
         if choice == "1":
             try:
@@ -530,7 +417,7 @@ async def handle_developer_mode(config, udid=None, rsd_host="127.0.0.1", rsd_por
                 print("  打开开关后设备会自动重启，之后本工具即可正常使用。")
             except Exception as e:
                 print(f"[ERROR] 操作失败: {e}")
-            await rsd.close()
+            await runner.close()
             return False
         elif choice == "2":
             print()
@@ -539,20 +426,19 @@ async def handle_developer_mode(config, udid=None, rsd_host="127.0.0.1", rsd_por
             try:
                 await enable_developer_mode(rsd)
                 print("[OK] 开发者模式已激活！")
-                await rsd.close()
+                await runner.close()
                 return True
             except RuntimeError as e:
                 print(f"[ERROR] {e}")
             except Exception as e:
                 print(f"[ERROR] 激活失败: {e}")
-            await rsd.close()
+            await runner.close()
             return False
         print("  请输入 1, 2 或 Q")
 
 
-def start_stop_listener():
+def start_stop_listener(runner):
     """F12 键停止（可选，pynput 不可用时跳过）"""
-    global stop_requested
     try:
         from pynput import keyboard
     except ImportError:
@@ -560,10 +446,9 @@ def start_stop_listener():
         return
 
     def on_press(key):
-        global stop_requested
         if key == keyboard.Key.f12:
             print("\n[STOP] F12 停止")
-            stop_requested = True
+            runner.request_stop()
             return False
 
     keyboard.Listener(on_press=on_press).start()
@@ -572,14 +457,13 @@ def start_stop_listener():
 # ==================== 主流程 ====================
 
 
-async def async_main(args, preset_mode=None, preset_route_data=None, rsd_host="127.0.0.1", rsd_port=None):
-    global stop_requested, json_mode, _json_lock
+async def async_main(args, preset_mode=None, preset_route_name=None, rsd_host="127.0.0.1", rsd_port=None):
+    global _json_lock
 
-    json_mode = getattr(args, 'json', False)
-    if json_mode:
+    use_json = getattr(args, "json", False)
+    if use_json:
         import threading
         _json_lock = threading.Lock()
-        asyncio.create_task(_stdin_reader())
 
     config = load_config()
 
@@ -607,44 +491,38 @@ async def async_main(args, preset_mode=None, preset_route_data=None, rsd_host="1
         return
 
     if mode == "route":
-        if preset_route_data:
-            route_data = preset_route_data
-        else:
-            filename = select_route(route_arg=args.route)
-            route_data = load_route(filename)
+        route_name = preset_route_name or select_route(route_arg=args.route)
     else:
+        route_name = None
         rw = config.get("random_walk", {})
         if not rw.get("corners"):
             print("[ERROR] random_walk 模式需要在 config.json 中设置 random_walk.corners")
             print("  请使用交互模式设置矩形区域，或编辑 config.json")
             sys.exit(1)
 
-    rsd = await cli_connect(udid=args.udid, rsd_host=rsd_host, rsd_port=rsd_port)
+    runner = await cli_connect(udid=args.udid, rsd_host=rsd_host, rsd_port=rsd_port)
 
     try:
-        if not await check_developer_mode(rsd):
+        if not await check_developer_mode(runner.rsd):
             print("\n[WARN] 开发者模式未开启 — 虚拟定位可能不生效")
             print("  可用 python main.py --devmode 检查并开启")
             print()
     except Exception:
         pass
 
-    start_stop_listener()
+    start_stop_listener(runner)
+    if use_json:
+        asyncio.create_task(_stdin_reader(runner))
 
     try:
-        async with DeviceLocalizer(rsd) as localizer:
-            if not stop_requested:
-                if mode == "route":
-                    await run_route(localizer, route_data, config)
-                elif mode == "pace":
-                    await run_pace(localizer, config)
-                else:
-                    await run_random_walk(localizer, config)
-            await localizer.clear()
+        await runner.run(mode, config, route_name=route_name, emit=make_cli_emit(mode, use_json))
+    except asyncio.CancelledError:
+        await runner.stop()
+        raise
     except KeyboardInterrupt:
         print("\n[STOP] 用户中断")
     finally:
-        stop_requested = True
+        await runner.close()
 
 
 def main():
@@ -663,28 +541,21 @@ def main():
     parser.add_argument("--rsd", help="手动指定 RSD 地址（不指定则自动启动 tunnel）")
     parser.add_argument("--interval", "-i", type=float, help="定位间隔（秒）")
     parser.add_argument("--devmode", action="store_true", help="检查/激活开发者模式")
-    parser.add_argument("--json", action="store_true", help="JSON 行输出模式（供 SwiftUI 前端使用）")
+    parser.add_argument("--json", action="store_true", help="JSON 行输出模式（供脚本调用）")
     parser.add_argument("--list-devices", action="store_true", help="列出 USB 连接的 iOS 设备")
+    parser.add_argument("--web", action="store_true", help="启动本地 Web 界面")
+    parser.add_argument("--port", type=int, default=8765, help="Web 界面端口（默认 8765）")
+    parser.add_argument("--no-browser", action="store_true", help="启动 Web 界面时不自动打开浏览器")
     args = parser.parse_args()
 
+    # --web: 本地 Web 界面
+    if args.web:
+        from backend.api import serve
+        serve(port=args.port, open_browser=not args.no_browser)
+        return
+
     # 解析 --rsd: 支持 "host:port" / "[ipv6]:port" / "host port" / 纯端口
-    rsd_host = "127.0.0.1"
-    rsd_port = None
-    if args.rsd:
-        s = args.rsd.strip()
-        if " " in s:
-            parts = s.rsplit(" ", 1)
-            rsd_host = parts[0].strip("[]")
-            rsd_port = int(parts[1])
-        elif s.startswith("[") and "]:" in s:
-            bracket = s.index("]")
-            rsd_host = s[1:bracket]
-            rsd_port = int(s[bracket + 2:])
-        elif ":" in s and s.count(":") == 1:
-            rsd_host, port_str = s.rsplit(":", 1)
-            rsd_port = int(port_str)
-        else:
-            rsd_port = int(s)
+    rsd_host, rsd_port = parse_rsd(args.rsd)
 
     # --list-devices: 仅列出设备
     if args.list_devices:
@@ -724,16 +595,18 @@ def main():
             traceback.print_exc()
         finally:
             print("\n程序结束")
-            try:
-                input("按回车键退出...")
-            except EOFError:
-                pass
+            if not args.json:
+                try:
+                    input("按回车键退出...")
+                except EOFError:
+                    pass
         return
 
     # 交互式菜单
     while True:
         config = load_config()
-        mode, route_data, _ = interactive_setup(config)
+        mode, _, _ = interactive_setup(config)
+        route_name = None
 
         if mode == "load_preset":
             # 加载预设配置
@@ -769,8 +642,7 @@ def main():
             continue
 
         if mode == "route":
-            filename = select_route()
-            route_data = load_route(filename)
+            route_name = select_route()
 
         if mode in ("calibrate", "developer_mode"):
             try:
@@ -783,7 +655,8 @@ def main():
             continue
 
         try:
-            asyncio.run(async_main(args, preset_mode=mode, preset_route_data=route_data, rsd_host=rsd_host, rsd_port=rsd_port))
+            asyncio.run(async_main(args, preset_mode=mode, preset_route_name=route_name,
+                                   rsd_host=rsd_host, rsd_port=rsd_port))
         except Exception as e:
             print(f"\n[ERROR] {e}")
             import traceback

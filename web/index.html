@@ -1,0 +1,285 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>GeoPilot · 定位工作台</title>
+<link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+<aside class="sidebar">
+  <a class="brand" href="/" aria-label="GeoPilot 首页"><span class="logo"><svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="7"/><circle cx="12" cy="12" r="2"/><path d="M12 2v3m0 14v3M2 12h3m14 0h3"/></svg></span><span>GeoPilot<small>LOCATION STUDIO</small></span></a>
+  <div class="nav-label">工作空间</div>
+  <nav id="nav" aria-label="主导航">
+    <button class="nav-item active" data-view="home"><svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="6" y="2" width="12" height="20" rx="3"/><path d="M10 5h4m-3 14h2"/></svg><span>设备概览</span><i></i></button>
+    <button class="nav-item " data-view="pace"><svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="5" width="18" height="14" rx="7"/><rect x="7" y="9" width="10" height="6" rx="3"/></svg><span>配速跑道</span></button>
+    <button class="nav-item " data-view="walk"><svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 18c0-9 16 0 16-10 0-6-10-5-10 0"/><circle cx="4" cy="18" r="2"/><circle cx="10" cy="8" r="2"/></svg><span>随机游走</span></button>
+    <button class="nav-item " data-view="route"><svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m3 5 6-2 6 2 6-2v16l-6 2-6-2-6 2Zm6-2v16m6-14v16"/></svg><span>路线播放</span></button>
+    <button class="nav-item " data-view="calibrate"><svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="7"/><circle cx="12" cy="12" r="2"/><path d="M12 2v3m0 14v3M2 12h3m14 0h3"/></svg><span>校准场地</span></button>
+    <button class="nav-item " data-view="presets"><svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 7V5a2 2 0 0 1 2-2h5l2 3h7a2 2 0 0 1 2 2v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z"/></svg><span>场地预设</span></button>
+  </nav>
+  <div class="sidebar-guide"><svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 15 6-6m-5-3 2-2a5 5 0 0 1 7 7l-2 2m-3 5-2 2a5 5 0 0 1-7-7l2-2"/></svg><b>从连接开始</b><p>通过 USB 连接 iPhone，<br>让每一段轨迹尽在掌握。</p></div>
+  <div class="sidebar-foot"><span class="status-dot"></span><div id="conn-state">待连接</div><span class="local-label">本地运行</span></div>
+</aside>
+
+<main>
+  <header class="topbar">
+    <div class="left"><span class="breadcrumb">工作空间 <span>/</span> <b id="breadcrumb-title">设备概览</b></span>
+      <span id="device-chip" class="chip">未连接设备</span>
+      <span id="tunnel-chip" class="chip ghost hidden"></span>
+    </div>
+    <div class="right">
+      <button id="btn-connect" class="btn primary"><svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 15 6-6m-5-3 2-2a5 5 0 0 1 7 7l-2 2m-3 5-2 2a5 5 0 0 1-7-7l2-2"/></svg>连接设备</button>
+      <button id="btn-disconnect" class="btn ghost hidden">断开</button>
+      <button id="btn-stop" class="btn danger hidden">停止</button>
+    </div>
+  </header>
+
+  <div class="page-heading"><div><div class="eyebrow">YOUR LOCATION, YOUR CONTROL</div><h1 id="page-title">设备概览</h1><p id="page-description">连接你的设备，开启下一段探索。</p></div><span class="workspace-badge"><span class="status-dot"></span> 本地工作空间</span></div>
+  <!-- ==================== 设备 ==================== -->
+  <section class="view active" id="view-home">
+    <div class="hero">
+      <div class="hero-copy"><span class="hero-kicker">精确定位 · 自由探索</span><h2>每一段轨迹，<br>都由你来定义。</h2><p>从一个坐标，到一条完整路线。<br>在简洁的工作空间里，轻松掌控你的定位。</p><button class="btn primary" data-goto="pace">配置我的第一条轨迹 <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12h14m-5-5 5 5-5 5"/></svg></button><span class="hero-note">支持配速跑道、随机游走与 GPX 路线</span></div>
+      <svg class="hero-map" viewBox="0 0 620 330" fill="none" role="img" aria-label="SVG 绘制的地图与定位路线示意图">
+        <defs><pattern id="map-grid" width="32" height="32" patternUnits="userSpaceOnUse"><path d="M32 0H0V32" stroke="var(--map-grid, #d9e7df)" stroke-width=".6"/></pattern><linearGradient id="map-fade"><stop stop-color="var(--map-surface, #eef6ee)" stop-opacity="0"/><stop offset=".3" stop-color="var(--map-surface, #eef6ee)"/></linearGradient></defs>
+        <rect width="620" height="330" fill="url(#map-grid)"/>
+        <path d="M360-30c-65 92 17 102-29 180s-16 128 25 220" stroke="var(--map-water, #d1e7e4)" stroke-width="42"/>
+        <g fill="var(--map-block, #e1ebdf)" stroke="var(--map-border, #d4e2d3)"><rect x="115" y="42" width="119" height="64" rx="14"/><rect x="405" y="44" width="141" height="66" rx="14"/><rect x="440" y="227" width="131" height="71" rx="14"/><path d="M120 216h104v79H95v-51Z"/></g>
+        <g stroke="var(--map-road, #fcfdf9)" stroke-width="13"><path d="M65 143 590 143M265-20v360M56 203h555M399-20v355M66 12l520 304"/></g><g stroke="var(--map-border, #d5dfd1)" stroke-width="1"><path d="M65 143 590 143M265-20v360M56 203h555M399-20v355"/></g>
+        <rect x="178" y="96" width="260" height="148" rx="74" fill="var(--map-track, #e5efdc)" stroke="var(--map-border, #c7d9b8)"/>
+        <rect x="190" y="108" width="236" height="124" rx="62" stroke="var(--map-border, #c0d0b4)"/>
+        <rect x="203" y="121" width="210" height="98" rx="49" fill="var(--map-field, #d7e7ca)" stroke="var(--map-border, #bacfb0)"/>
+        <path d="M310 108h54a62 62 0 0 1 0 124H252a62 62 0 0 1-62-62c0-34 28-62 62-62h58" stroke="var(--map-marker, #247f60)" stroke-width="4" stroke-linecap="round" stroke-dasharray="7 7"/>
+        <path d="M252 232a62 62 0 0 1-62-62c0-34 28-62 62-62h58" stroke="var(--map-marker, #247f60)" stroke-width="4" stroke-linecap="round"/>
+        <circle cx="252" cy="232" r="7" fill="var(--map-surface, white)" stroke="var(--map-marker, #247f60)" stroke-width="3"/>
+        <circle cx="310" cy="108" r="24" fill="var(--map-marker, #247f60)" fill-opacity=".1"/><circle cx="310" cy="108" r="14" fill="var(--map-marker, #247f60)" fill-opacity=".15"/><circle cx="310" cy="108" r="7" fill="var(--map-marker, #247f60)" stroke="var(--map-surface, white)" stroke-width="3"/>
+        <g transform="translate(292 40)"><rect width="124" height="35" rx="9" fill="var(--map-surface, white)" stroke="var(--map-border, #d6e3d5)"/><circle cx="17" cy="17" r="4" fill="var(--map-marker, #247f60)"/><text x="30" y="22" fill="var(--map-label, #345c49)" font-size="12" font-family="sans-serif">探索，从这里开始</text><path d="m14 35 6 7 6-7" fill="var(--map-surface, white)"/></g>
+        <g transform="translate(411 264)"><rect width="150" height="37" rx="8" fill="var(--map-surface, white)" stroke="var(--map-border, #d6e3d5)"/><path d="M12 24V13m5 11V9m5 15V16" stroke="var(--map-marker, #247f60)" stroke-width="2"/><text x="34" y="23" fill="var(--map-label, #596e60)" font-size="11" font-family="sans-serif">路线示意 · 自由定义</text></g>
+        <g transform="translate(563 32)" stroke="var(--map-label, #78907b)"><circle r="15"/><path d="m0-9-4 13 4-3 4 3Z" fill="var(--map-label, #78907b)"/></g>
+      </svg>
+    </div>
+    <div class="section-heading"><h2>连接与准备</h2><span>完成设备连接，即可开始定位</span></div>
+
+    <div class="grid-2">
+      <div class="card">
+        <div class="card-head">
+          <h2><svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="6" y="2" width="12" height="20" rx="3"/><path d="M10 5h4m-3 14h2"/></svg>我的设备</h2>
+          <button id="btn-refresh-devices" class="btn small ghost"><svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 7v5h-5M4 17v-5h5"/><path d="M6 6a8 8 0 0 1 13 3M5 15a8 8 0 0 0 13 3"/></svg>刷新</button>
+        </div>
+        <div id="device-list" class="device-list"><div class="muted">正在扫描…</div></div>
+      </div>
+      <div class="card">
+        <div class="card-head"><h2><svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m8 7-5 5 5 5m8-10 5 5-5 5m-3-13-2 16"/></svg>开发者模式</h2><span class="tag">iOS 16+</span></div>
+        <p class="muted small">iOS 16+ 需要开启开发者模式才能使用虚拟定位。</p>
+        <div id="devmode-state" class="kv"><span>状态</span><b id="devmode-text">—</b></div>
+        <div class="row gap">
+          <button id="btn-devmode-check" class="btn small">检查</button>
+          <button id="btn-devmode-reveal" class="btn small">显示设置选项</button>
+          <button id="btn-devmode-enable" class="btn small danger">激活并重启手机</button>
+        </div>
+      </div>
+    </div>
+    <div class="card">
+      <div class="card-head">
+        <h2><svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 12h5l3-8 4 16 3-8h5"/></svg>活动日志 <span class="live-label">实时</span></h2>
+        <button id="btn-copy-log" class="btn small ghost"><svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="8" y="8" width="12" height="13" rx="2"/><path d="M16 8V3H3v13h5"/></svg>复制</button>
+      </div>
+      <div id="log" class="log"></div>
+    </div>
+  </section>
+
+  <!-- ==================== 配速跑道 ==================== -->
+  <section class="view" id="view-pace">
+    <div class="grid-2">
+      <div class="card">
+        <div class="card-head"><h2>配速设置</h2></div>
+        <label class="field">配速 (min/km)
+          <input type="number" data-path="random_walk.pace_min_per_km" min="3" max="10" step="0.1">
+        </label>
+        <label class="field">时长（分钟）
+          <input type="number" data-path="random_walk.duration_minutes" min="1" max="180" step="1">
+        </label>
+        <label class="field">GPS 抖动（米）
+          <input type="number" data-path="jitter_meters" min="0" max="10" step="0.5">
+        </label>
+        <label class="field">横向偏移（米）
+          <input type="number" data-path="lateral_offset_meters" min="0" max="20" step="1">
+        </label>
+        <div class="corners" id="pace-corners"></div>
+        <div class="row gap">
+          <button class="btn small ghost" data-goto="calibrate">去校准矩形</button>
+          <button id="btn-preview-pace" class="btn small ghost">刷新预览</button>
+        </div>
+      </div>
+      <div class="card">
+        <div class="card-head"><h2>跑道预览</h2></div>
+        <svg id="canvas-pace" class="canvas" viewBox="0 0 600 330" role="img" aria-label="定位轨迹预览"></svg>
+        <button id="btn-start-pace" class="btn primary block big">开始跑步</button>
+      </div>
+    </div>
+  </section>
+
+  <!-- ==================== 随机游走 ==================== -->
+  <section class="view" id="view-walk">
+    <div class="grid-2">
+      <div class="card">
+        <div class="card-head"><h2>随机游走</h2></div>
+        <label class="field">速度 (m/s)
+          <input type="number" data-path="random_walk.speed_ms" min="0.5" max="15" step="0.5">
+        </label>
+        <label class="field">时长（分钟）
+          <input type="number" data-path="random_walk.duration_minutes" min="1" max="180" step="1">
+        </label>
+        <label class="field">方向变化 (deg)
+          <input type="number" data-path="random_walk.direction_change_stddev" min="0" max="90" step="1">
+        </label>
+        <label class="field">GPS 抖动（米）
+          <input type="number" data-path="jitter_meters" min="0" max="10" step="0.5">
+        </label>
+        <div class="corners" id="walk-corners"></div>
+        <button class="btn small ghost" data-goto="calibrate">去校准矩形</button>
+      </div>
+      <div class="card">
+        <div class="card-head"><h2>区域预览</h2></div>
+        <svg id="canvas-walk" class="canvas" viewBox="0 0 600 330" role="img" aria-label="定位轨迹预览"></svg>
+        <button id="btn-start-walk" class="btn primary block big">开始游走</button>
+      </div>
+    </div>
+  </section>
+
+  <!-- ==================== 路线播放 ==================== -->
+  <section class="view" id="view-route">
+    <div class="grid-2">
+      <div class="card">
+        <div class="card-head">
+          <h2>路线</h2>
+          <button id="btn-refresh-routes" class="btn small ghost">刷新</button>
+        </div>
+        <div id="route-list" class="list"></div>
+        <label class="field">循环圈数
+          <input type="number" data-path="loop_count" min="1" max="1000" step="1">
+        </label>
+        <label class="field">点间隔（秒）
+          <input type="number" data-path="point_interval" min="0.01" max="2" step="0.01">
+        </label>
+        <div class="row gap">
+          <input type="file" id="gpx-file" accept=".gpx,application/gpx+xml" class="hidden">
+          <button id="btn-import-gpx" class="btn small ghost">导入 GPX</button>
+          <span id="import-status" class="muted small"></span>
+        </div>
+      </div>
+      <div class="card">
+        <div class="card-head"><h2>路线预览</h2></div>
+        <svg id="canvas-route" class="canvas" viewBox="0 0 600 330" role="img" aria-label="定位轨迹预览"></svg>
+        <button id="btn-start-route" class="btn primary block big">开始回放</button>
+      </div>
+    </div>
+  </section>
+
+  <!-- ==================== 校准 ==================== -->
+  <section class="view" id="view-calibrate">
+    <div class="grid-2">
+      <div class="card">
+        <div class="card-head"><h2>四角校准</h2></div>
+        <p class="muted small">看 iPhone 上的地图蓝点，用方向键把它挪到操场角落，然后确认。确认后从当前位置继续校准下一个角：左上 → 右上 → 右下 → 左下。</p>
+
+        <div id="calib-start" class="calib-start">
+          <div class="kv"><span>当前基准</span><b id="calib-source">—</b></div>
+          <div class="row gap">
+            <button id="btn-calib-geo" class="btn primary">使用电脑定位并开始</button>
+            <button id="btn-calib-manual" class="btn ghost">用上次位置开始</button>
+          </div>
+          <p class="muted small" id="calib-geo-hint"></p>
+        </div>
+
+        <div id="calib-panel" class="hidden">
+          <div class="calib-progress">
+            <span id="calib-step-label">1/4 · 左上角 (NW)</span>
+            <span class="muted small">基准：<b id="calib-source2">—</b></span>
+          </div>
+          <div class="coord-big">
+            <div><span class="muted small">纬度</span><b id="calib-lat">—</b></div>
+            <div><span class="muted small">经度</span><b id="calib-lng">—</b></div>
+          </div>
+          <div id="calib-dist" class="muted small"></div>
+
+          <div class="dpad">
+            <button class="dpad-btn up" data-dir="n">↑ 北</button>
+            <button class="dpad-btn left" data-dir="w">← 西</button>
+            <button class="dpad-btn right" data-dir="e">东 →</button>
+            <button class="dpad-btn down" data-dir="s">↓ 南</button>
+          </div>
+          <div class="steps" id="calib-steps">
+            <button class="btn small ghost" data-step="1">1m</button>
+            <button class="btn small ghost" data-step="5">5m</button>
+            <button class="btn small ghost active" data-step="20">20m</button>
+            <button class="btn small ghost" data-step="100">100m</button>
+          </div>
+          <div class="row gap wrap">
+            <button id="btn-calib-confirm" class="btn primary">确认此角</button>
+            <button id="btn-calib-back" class="btn ghost" title="回到本角起点；已在起点时再按一次撤销上一个角">重来</button>
+            <button id="btn-calib-skip" class="btn ghost">跳过</button>
+            <button id="btn-calib-cancel" class="btn ghost danger-text">取消</button>
+          </div>
+          <p class="muted small">提示：也可以直接用键盘方向键移动。</p>
+        </div>
+      </div>
+      <div class="card">
+        <div class="card-head"><h2>矩形预览</h2></div>
+        <svg id="canvas-calib" class="canvas" viewBox="0 0 600 330" role="img" aria-label="定位轨迹预览"></svg>
+      </div>
+    </div>
+  </section>
+
+  <!-- ==================== 预设 ==================== -->
+  <section class="view" id="view-presets">
+    <div class="card">
+      <div class="card-head"><h2>场地预设</h2></div>
+      <div id="preset-list" class="list"></div>
+      <div class="row gap">
+        <input type="text" id="preset-name" placeholder="预设名称" class="input">
+        <button id="btn-preset-save" class="btn small">另存当前配置为预设</button>
+      </div>
+    </div>
+  </section>
+
+  <!-- ==================== 运行仪表盘 ==================== -->
+  <section class="view" id="view-run">
+    <div class="grid-2">
+      <div class="card">
+        <div class="card-head">
+          <h2 id="run-title">运行中</h2>
+          <span id="run-mode-chip" class="chip ghost"></span>
+        </div>
+        <div class="stats">
+          <div class="stat"><b id="run-dist">0</b><span>米</span></div>
+          <div class="stat"><b id="run-pace">--</b><span>min/km</span></div>
+          <div class="stat"><b id="run-time">0:00</b><span>耗时</span></div>
+        </div>
+        <div class="progress"><div id="run-bar"></div></div>
+        <div class="kv"><span>Tick</span><b id="run-tick">0</b></div>
+        <div class="kv"><span>圈数</span><b id="run-lap">—</b></div>
+        <div class="row gap">
+          <button id="btn-run-stop" class="btn danger">停止</button>
+          <button id="btn-run-back" class="btn ghost hidden">返回</button>
+        </div>
+      </div>
+      <div class="card">
+        <div class="card-head"><h2>轨迹</h2></div>
+        <svg id="canvas-run" class="canvas" viewBox="0 0 600 330" role="img" aria-label="定位轨迹预览"></svg>
+        <div class="kv"><span>当前坐标</span><b id="run-coord">—</b></div>
+        <button id="btn-copy-coord" class="btn small ghost">复制坐标</button>
+      </div>
+    </div>
+    <div class="card">
+      <div class="card-head"><h2>运行日志</h2></div>
+      <div id="run-info" class="log"></div>
+    </div>
+  </section>
+<footer class="main-footer"><span>GeoPilot <span class="footer-divider">/</span> 让定位更自由</span><span>USB 连接 · 本地运行</span></footer>
+</main>
+
+<div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
+<script src="/static/app.js"></script>
+</body>
+</html>

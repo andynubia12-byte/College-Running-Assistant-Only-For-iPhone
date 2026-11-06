@@ -11,101 +11,28 @@
 import argparse
 import math
 import random
+from itertools import groupby
 import sys
 
-import matplotlib
-
-# macOS: 优先用原生后端，fallback 到 Agg（纯文件导出，不弹窗）
-try:
-    matplotlib.use("MacOSX")
-except Exception:
-    matplotlib.use("Agg")
-
-import matplotlib.pyplot as plt
-
 from backend.config import load_config, load_config_preset
-from backend.modes import (
-    generate_track,
-    _deg_per_m,
-    apply_jitter,
-    parse_rectangle,
-    METERS_PER_DEG_LAT,
-)
+from backend.modes import METERS_PER_DEG_LAT, _pace_lat_lng, _pace_outline, pace_geometry, pace_samples
 
 
 def simulate_laps(config, num_laps=15, seed=None):
-    """模拟 N 圈跑道轨迹（与 gen_pace 逻辑一致）。"""
+    """用运行时的轨迹采样器模拟多圈。"""
     if seed is not None:
         random.seed(seed)
-
-    rw = config["random_walk"]
-    bounds = parse_rectangle(rw["corners"])
-    margin_m = rw.get("ellipse_margin_meters", 2)
-    track_points = rw.get("ellipse_points", 200)
-    jitter_meters = config.get("jitter_meters", 1.0)
-    lateral_offset_m = config.get("lateral_offset_meters", 4.0)
-    ellipse_ratio = rw.get("ellipse_ratio", 1.15)
-
-    center_lat = (bounds["min_lat"] + bounds["max_lat"]) / 2
-    center_lng = (bounds["min_lng"] + bounds["max_lng"]) / 2
-    w_m = (bounds["max_lng"] - bounds["min_lng"]) * METERS_PER_DEG_LAT * math.cos(math.radians(center_lat))
-    h_m = (bounds["max_lat"] - bounds["min_lat"]) * METERS_PER_DEG_LAT
-    vertical = h_m >= w_m
-    short = min(w_m, h_m) / 2 - margin_m
-    long = max(w_m, h_m)
-    base_R = max(short, 3)
-    base_L = max(long - 2 * base_R, 5)
-
-    # 生成一次标准跑道
-    R = base_R * random.uniform(0.8, 1.0)
-    L = max(long - 2 * R, 5)
-    coords, _lap_dist = generate_track(bounds, R, L, track_points, vertical, ellipse_ratio, corner_cut=1.5)
-    per_lat_d, per_lng_d = _deg_per_m(center_lat)
-
-    # 状态变量（与 gen_pace 一致）
-    current_offset = 0.0
-    spiral_lat_offset = 0.0
-    spiral_lng_offset = 0.0
-    spiral_step = 0.15
-    drift_sigma = lateral_offset_m / 5
-
-    all_lats, all_lngs = [], []
+    g = pace_geometry(config)
+    outline, distances = _pace_outline(g)
     lap_lines = []
-
-    for lap in range(num_laps):
-        # 横向偏移随机游走
-        current_offset += random.gauss(0, drift_sigma)
-        current_offset = max(-lateral_offset_m, min(lateral_offset_m, current_offset))
-        # 随机螺旋
-        spiral_step_rnd = spiral_step * random.uniform(0.5, 1.5)
-        if vertical:
-            spiral_lng_offset += spiral_step_rnd
-        else:
-            spiral_lat_offset += spiral_step_rnd
-        # 首圈更强交叉
-        if lap == 1:
-            current_offset += random.choice([-1, 1]) * random.uniform(3, 5)
-        # 偶尔换方向
-        if random.random() < 0.05:
-            current_offset *= -1
-
-        lap_lats, lap_lngs = [], []
-        for pt in coords:
-            if vertical:
-                slat = pt["lat"] + spiral_lat_offset * per_lat_d
-                slng = pt["lng"] + (current_offset + spiral_lng_offset) * per_lng_d
-            else:
-                slat = pt["lat"] + (current_offset + spiral_lat_offset) * per_lat_d
-                slng = pt["lng"] + spiral_lng_offset * per_lng_d
-
-            lat, lng = apply_jitter(slat, slng, jitter_meters)
-            all_lats.append(lat)
-            all_lngs.append(lng)
-            lap_lats.append(lat)
-            lap_lngs.append(lng)
-        lap_lines.append((lap_lats, lap_lngs))
-
-    return all_lats, all_lngs, bounds, lap_lines
+    for lap, samples in groupby(pace_samples(g, outline, distances), key=lambda sample: sample[0]):
+        if lap >= num_laps:
+            break
+        points = [_pace_lat_lng(g, x + dx, y + dy) for _, (x, y), (dx, dy) in samples]
+        lap_lines.append(tuple(zip(*points)))
+    lats = [lat for lap_lats, _ in lap_lines for lat in lap_lats]
+    lngs = [lng for _, lap_lngs in lap_lines for lng in lap_lngs]
+    return lats, lngs, lap_lines
 
 
 def main():
@@ -136,8 +63,16 @@ def main():
         print("[ERROR] 配置中没有 random_walk.corners，无法生成跑道")
         sys.exit(1)
 
-    # 模拟
-    lats, lngs, bounds, lap_lines = simulate_laps(config, args.laps, args.seed)
+    if args.laps < 1:
+        parser.error("--laps 必须大于零")
+
+    import matplotlib
+
+    if args.output:
+        matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    lats, lngs, lap_lines = simulate_laps(config, args.laps, args.seed)
 
     # 画图
     fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(16, 7))
@@ -168,9 +103,7 @@ def main():
     lng_m = lng_range * METERS_PER_DEG_LAT * math.cos(math.radians(sum(lats) / len(lats)))
     print(f"\nLaps: {args.laps}")
     print(f"Total points: {len(lats)}")
-    print(f"Field size: {lat_m:.1f}m x {lng_m:.1f}m")
-    print(f"Lateral offset range: +/-{config.get('lateral_offset_meters', 4.0)}m")
-    print(f"GPS jitter: +/-{config.get('jitter_meters', 1.0)}m")
+    print(f"Track extent: {lat_m:.1f}m x {lng_m:.1f}m")
 
     if args.output:
         fig.savefig(args.output, dpi=150, bbox_inches="tight")

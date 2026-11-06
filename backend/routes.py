@@ -58,19 +58,13 @@ def load_route_by_name(name_or_index):
     raise FileNotFoundError(f"未找到路线: {name_or_index}")
 
 
-def import_gpx(gpx_path):
-    """导入 GPX 文件并保存为 JSON 路线。返回保存后的文件信息。"""
+def _parse_gpx(content):
+    """解析 GPX 内容，返回坐标列表"""
     import xml.etree.ElementTree as ET
 
-    path = Path(gpx_path)
-    if not path.exists():
-        raise FileNotFoundError(f"文件不存在: {gpx_path}")
-
     NS = {"gpx": "http://www.topografix.com/GPX/1/1"}
-    tree = ET.parse(path)
-    root = tree.getroot()
+    root = ET.fromstring(content)
 
-    # 尝试多种 GPX 格式
     points = root.findall(".//gpx:trk/gpx:trkseg/gpx:trkpt", NS)
     if not points:
         ns = "http://www.topografix.com/GPX/1/1"
@@ -85,21 +79,31 @@ def import_gpx(gpx_path):
     if not points:
         raise ValueError("GPX 文件中未找到轨迹点（支持 trkpt / wpt / rtept）")
 
-    coords = [{"lat": float(pt.get("lat")), "lng": float(pt.get("lon"))} for pt in points]
+    return [{"lat": float(pt.get("lat")), "lng": float(pt.get("lon"))} for pt in points]
 
-    route_name = path.stem
-    route_data = {
-        "route_name": route_name,
-        "source": path.name,
-        "coordinates": coords,
-    }
 
+def _save_route(route_name, coords, source=None):
+    """把坐标保存为 routes/<name>.json，返回文件信息"""
     ROUTES_DIR.mkdir(exist_ok=True)
+    route_data = {"route_name": route_name, "coordinates": coords}
+    if source:
+        route_data["source"] = source
     out_path = ROUTES_DIR / f"{route_name}.json"
     out_path.write_text(json.dumps(route_data, indent=2, ensure_ascii=False), encoding="utf-8")
+    return {"filename": out_path.name, "name": route_name, "points": len(coords)}
 
-    return {
-        "filename": out_path.name,
-        "name": route_name,
-        "points": len(coords),
-    }
+
+def import_gpx(gpx_path):
+    """导入 GPX 文件并保存为 JSON 路线。返回保存后的文件信息。"""
+    path = Path(gpx_path)
+    if not path.exists():
+        raise FileNotFoundError(f"文件不存在: {gpx_path}")
+    coords = _parse_gpx(path.read_bytes())
+    return _save_route(path.stem, coords, source=path.name)
+
+
+def import_gpx_content(content, route_name=None):
+    """导入 GPX 文本内容（Web 上传用）"""
+    coords = _parse_gpx(content)
+    name = (route_name or "imported").strip() or "imported"
+    return _save_route(name, coords)

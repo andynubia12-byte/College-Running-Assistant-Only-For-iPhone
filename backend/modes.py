@@ -2,6 +2,7 @@
 """三种定位模式的轨迹生成逻辑"""
 
 import asyncio
+from bisect import bisect_right
 import math
 import random
 import time
@@ -36,234 +37,222 @@ def _deg_per_m(lat):
     return 1.0 / METERS_PER_DEG_LAT, 1.0 / (METERS_PER_DEG_LAT * math.cos(math.radians(lat)))
 
 
-def _offset(lat, lng, dlat_m, dlng_m):
-    """从 (lat, lng) 偏移 (dlat_m, dlng_m) 米"""
-    dlat_d, dlng_d = _deg_per_m(lat)
-    return {"lat": lat + dlat_m * dlat_d, "lng": lng + dlng_m * dlng_d}
+def pace_geometry(config):
+    """在场地中心建立米制坐标，沿四角的长边布置跑道。"""
+    try:
+        rw = config["random_walk"]
+        corners = [(rw["corners"][key]["lat"], rw["corners"][key]["lng"])
+                   for key in ("nw", "ne", "se", "sw")]
+    except (KeyError, TypeError) as e:
+        raise ValueError("请先完成场地四角校准") from e
+    if not all(math.isfinite(lat) and abs(lat) < 90 and math.isfinite(lng) and abs(lng) <= 180
+               for lat, lng in corners):
+        raise ValueError("场地坐标无效")
+
+    lat0, lng0 = (sum(axis) / 4 for axis in zip(*corners))
+    lat_deg, lng_deg = _deg_per_m(lat0)
+    points = [((lng - lng0) / lng_deg, (lat - lat0) / lat_deg) for lat, lng in corners]
+    nw, ne, se, sw = points
+    east = (ne[0] + se[0] - nw[0] - sw[0], ne[1] + se[1] - nw[1] - sw[1])
+    south = (sw[0] + se[0] - nw[0] - ne[0], sw[1] + se[1] - nw[1] - ne[1])
+    axis = max((east, south), key=lambda v: math.hypot(*v))
+    axis_length = math.hypot(*axis)
+    if axis_length == 0:
+        raise ValueError("场地四角无法构成跑道")
+    ux, uy = (component / axis_length for component in axis)
+
+    edges = list(zip(points, points[1:] + points[:1]))
+    halfplanes = []
+    for (x, y), (xx, yy) in edges:
+        edge_length = math.hypot(xx - x, yy - y)
+        if edge_length == 0:
+            raise ValueError("场地四角存在重合")
+        # 按 NW → NE → SE → SW 顺序，边的左法向指向场地外。
+        nx, ny = (y - yy) / edge_length, (xx - x) / edge_length
+        clearance = nx * x + ny * y
+        if clearance <= 0 or any(nx * px + ny * py > clearance + 1e-6 for px, py in points):
+            raise ValueError("请按顺序校准场地四角")
+        halfplanes.append((nx * ux + ny * uy, -nx * uy + ny * ux, clearance))
+
+    pace = rw.get("pace_min_per_km", 5.0)
+    duration = rw.get("duration_seconds", 1800)
+    ratio = rw.get("ellipse_ratio", 1.15)
+    if not all(math.isfinite(value) and value > 0 for value in (pace, duration, ratio)):
+        raise ValueError("配速、时长和弯道比例必须大于零")
+    margin = rw.get("ellipse_margin_meters", 2)
+    lateral = config.get("lateral_offset_meters", 4.0)
+    jitter = config.get("jitter_meters", 1.0)
+    if not all(math.isfinite(value) and value >= 0 for value in (margin, lateral, jitter)):
+        raise ValueError("边距、横向偏移和 GPS 抖动必须是非负数")
+    available = min(clearance for _, _, clearance in halfplanes) - margin
+    if available <= 0:
+        raise ValueError("场地太小，无法保留跑道边距")
+    # 给小场地保留可用跑道宽度，两个扰动共享最多四分之一的净空间。
+    scale = min(1.0, available / (4 * (lateral + jitter))) if lateral + jitter else 1.0
+    lateral *= scale
+    jitter *= scale
+    reserve = margin + lateral + jitter
+
+    def axis_limit(component):
+        return min((edge[2] - reserve) / abs(edge[component])
+                   for edge in halfplanes if abs(edge[component]) > 1e-9)
+
+    half_long = axis_limit(0)
+    radius = min(axis_limit(1), half_long / ratio)
+    half_straight = max(0.0, half_long - radius * ratio)
+    # 用各条边的支撑距离检查整个跑道，再等比缩进斜边内。
+    fit = min(1.0, min(
+        (clearance - reserve) / (abs(nx) * half_straight + radius * math.hypot(nx * ratio, ny))
+        for nx, ny, clearance in halfplanes
+    ))
+    radius *= fit
+    half_straight *= fit
+
+    return {
+        "origin": (lat0, lng0), "degrees": (lat_deg, lng_deg), "axis": (ux, uy),
+        "vertical": abs(uy) >= abs(ux), "base_R": radius, "base_L": 2 * half_straight,
+        "ellipse_ratio": ratio, "track_points": max(24, int(rw.get("ellipse_points", 200))),
+        "pace_min_per_km": pace, "speed_ms": 1000 / (60 * pace), "duration": duration,
+        "margin_m": margin, "lateral_offset_m": lateral, "jitter_meters": jitter,
+    }
 
 
-def generate_track(bounds, R, L, track_points, vertical, ellipse_ratio=1.15, corner_cut=1.5):
-    """
-    生成跑道点序列：两个半椭圆弧 + 两条直道。
+def _pace_lat_lng(g, x, y):
+    lat, lng = g["origin"]
+    lat_deg, lng_deg = g["degrees"]
+    ux, uy = g["axis"]
+    return lat + (uy * x + ux * y) * lat_deg, lng + (ux * x - uy * y) * lng_deg
 
-    corner_cut: 弯道向内收缩量 (m)，模拟真人跑弯道时自然切角。
-    ellipse_ratio > 1 → 拉长的椭圆跑道，比正圆更接近真实操场。
-    vertical=True 表示直道沿经线（上下），弧线在纬线方向。
 
-    弧线加入低频正弦扰动（「手抖」效果），直道加入轻微蛇形偏移。
-    """
-    center_lat = (bounds["min_lat"] + bounds["max_lat"]) / 2
-    center_lng = (bounds["min_lng"] + bounds["max_lng"]) / 2
+def _pace_outline(g):
+    """闭合折线。顶点同时保存弧线与直道共用的单位法向。"""
+    radius = g["base_R"]
+    reach = radius * g["ellipse_ratio"]
+    half_straight = g["base_L"] / 2
+    count = g["track_points"] // 2
+    outline = []
+    for side in (1, -1):
+        for i in range(count + 1):
+            if half_straight == 0 and i == count:
+                continue
+            angle = -math.pi / 2 + math.pi * i / count
+            c, s = math.cos(angle), math.sin(angle)
+            nx, ny = c / reach, s / radius
+            norm = math.hypot(nx, ny)
+            outline.append((side * (half_straight + reach * c), side * radius * s,
+                            side * nx / norm, side * ny / norm))
+    outline.append(outline[0])
+    distances = [0.0]
+    for a, b in zip(outline, outline[1:]):
+        distances.append(distances[-1] + math.dist(a[:2], b[:2]))
+    return outline, distances
 
-    # 椭圆半轴：弯道往里收 corner_cut
-    rx = max(R * ellipse_ratio - corner_cut, 1)   # 长半轴（弧线伸展方向）
-    ry = max(R - corner_cut, 1)                    # 短半轴
 
-    if vertical:
-        half_L = L / 2
-        top_center = {"lat": center_lat + half_L * _deg_per_m(center_lat)[0], "lng": center_lng}
-        bot_center = {"lat": center_lat - half_L * _deg_per_m(center_lat)[0], "lng": center_lng}
-    else:
-        half_L = L / 2
-        top_center = {"lat": center_lat, "lng": center_lng + half_L * _deg_per_m(center_lat)[1]}
-        bot_center = {"lat": center_lat, "lng": center_lng - half_L * _deg_per_m(center_lat)[1]}
+def build_pace_track(g):
+    outline, distances = _pace_outline(g)
+    coords = [dict(zip(("lat", "lng"), _pace_lat_lng(g, x, y))) for x, y, _, _ in outline[:-1]]
+    return coords, distances[-1], g["base_R"], g["base_L"]
 
-    # 弧周长用椭圆近似: π * (3*(rx+ry) - sqrt((3*rx+ry)*(rx+3*ry)))
-    h = ((rx - ry) / (rx + ry)) ** 2 if (rx + ry) > 0 else 0
-    half_ellipse = math.pi * (rx + ry) * (1 + 3 * h / (10 + math.sqrt(4 - 3 * h))) / 2
-    straight = L
-    total = 2 * half_ellipse + 2 * straight
 
-    n_circle = max(int(track_points * half_ellipse / total), 3)
-    n_straight = max(int(track_points * straight / total), 2)
-    while 2 * n_circle + 2 * n_straight < track_points:
-        n_circle += 1
+def _smooth_noise(spacing):
+    """按距离平滑过渡到下一个随机值，跨圈时继续同一序列。"""
+    left, right = random.uniform(-1, 1), random.uniform(-1, 1)
+    start = 0.0
+    distance = yield
+    while True:
+        while distance >= start + spacing:
+            start += spacing
+            left, right = right, random.uniform(-1, 1)
+        fraction = (distance - start) / spacing
+        blend = (1 - math.cos(math.pi * fraction)) / 2
+        distance = yield left + (right - left) * blend
 
-    coords = []
 
-    # 弯道扰动参数（多重频率叠加）
-    wobble_phase = random.uniform(0, 2 * math.pi)
-    arc_jitter = R * 0.008        # 每个弧点的随机抖动 (~30cm)
+def pace_samples(g, outline, distances):
+    """按基准弧长取点，依次返回圈号、米制跑动位置和 GPS 偏移。"""
+    lap_length = distances[-1]
+    steps = math.ceil(lap_length / 1.5)
+    lateral = _smooth_noise(35)
+    gps_x, gps_y = _smooth_noise(6), _smooth_noise(6)
+    for noise in (lateral, gps_x, gps_y):
+        next(noise)
 
-    def ellipse_arc_points_xy(center, start_deg):
-        """生成带多重扰动的椭圆弧点。"""
-        nonlocal wobble_phase
-        for j in range(n_circle):
-            a = math.radians(start_deg + 180 * j / n_circle)
-            # 三重频率叠加的半径扰动
-            wobble = 1 + 0.015 * math.cos(a + wobble_phase) + 0.01 * math.cos(3 * a + wobble_phase * 1.7) + 0.005 * math.cos(5 * a + wobble_phase * 2.3)
-            ex = rx * wobble * math.sin(a)
-            ey = ry * wobble * math.cos(a)
-            # 微小随机抖动
-            ex += random.uniform(-arc_jitter, arc_jitter)
-            ey += random.uniform(-arc_jitter, arc_jitter)
-            coords.append(_offset(center["lat"], center["lng"], ex, ey))
-
-    def straight_points_xy(fr, to):
-        """生成多波蛇形直道点（模拟真人跑不直）。"""
-        wave_count = random.randint(3, 5)               # 3~5 个波浪
-        wave_amp = 0.4 + random.random() * 0.5           # 振幅 0.4~0.9m
-        for j in range(n_straight):
-            frac = j / n_straight
-            # 多波叠加
-            snake = wave_amp * (0.7 * math.sin(frac * math.pi * 2 * wave_count + wobble_phase) + 0.3 * math.sin(frac * math.pi * 5 + wobble_phase * 2))
-            lat_mid = fr["lat"] + (to["lat"] - fr["lat"]) * frac
-            lng_mid = fr["lng"] + (to["lng"] - fr["lng"]) * frac
-            if vertical:
-                coords.append(_offset(lat_mid, lng_mid, 0, snake))
-            else:
-                coords.append(_offset(lat_mid, lng_mid, snake, 0))
-
-    # 逆时针：下半椭圆弧(左→右) → 右直道(下→上) → 上半椭圆弧(右→左) → 左直道(上→下)
-    ellipse_arc_points_xy(bot_center, 180)
-    right_bot = coords[-1]
-    right_top = _offset(top_center["lat"], top_center["lng"], 0, rx)
-    straight_points_xy(right_bot, right_top)
-    ellipse_arc_points_xy(top_center, 0)
-    left_top = coords[-1]
-    left_bot = _offset(bot_center["lat"], bot_center["lng"], 0, -rx)
-    straight_points_xy(left_top, left_bot)
-
-    return coords, total
+    jitter = g["jitter_meters"] / math.sqrt(2)
+    index = 0
+    while True:
+        lap, step = divmod(index, steps)
+        along = lap_length * step / steps
+        segment = bisect_right(distances, along) - 1
+        fraction = (along - distances[segment]) / (distances[segment + 1] - distances[segment])
+        x, y, nx, ny = (a + (b - a) * fraction
+                        for a, b in zip(outline[segment], outline[segment + 1]))
+        distance = lap * lap_length + along
+        offset = lateral.send(distance) * g["lateral_offset_m"] * 0.8
+        yield lap, (x + nx * offset, y + ny * offset), (gps_x.send(distance) * jitter,
+                                                        gps_y.send(distance) * jitter)
+        index += 1
 
 
 async def gen_pace(config, stop_event):
-    """
-    配速跑道轨迹生成器（增强版）。
-
-    真实特征：
-    - 椭圆跑道（非正圆）
-    - 弯道低频扰动（「手抖」弧线）
-    - 直道蛇形偏移
-    - 变速配速（±15% 随机波动）
-    - 每圈横向漂移（随机游走）
-    - 螺旋累进（中心缓慢偏移）
-    - 首圈终点与起点交叉（约 3m）
-    """
-    rw = config["random_walk"]
-    bounds = parse_rectangle(rw["corners"])
-    pace_min_per_km = rw.get("pace_min_per_km", 5.0)
-    duration = rw.get("duration_seconds", 1800)
-    margin_m = rw.get("ellipse_margin_meters", 2)
-    track_points = rw.get("ellipse_points", 200)
-    jitter_meters = config.get("jitter_meters", 1.0)
-    lateral_offset_m = config.get("lateral_offset_meters", 4.0)
-    ellipse_ratio = rw.get("ellipse_ratio", 1.15)
-
-    center_lat = (bounds["min_lat"] + bounds["max_lat"]) / 2
-    center_lng = (bounds["min_lng"] + bounds["max_lng"]) / 2
-    w_m = (bounds["max_lng"] - bounds["min_lng"]) * METERS_PER_DEG_LAT * math.cos(math.radians(center_lat))
-    h_m = (bounds["max_lat"] - bounds["min_lat"]) * METERS_PER_DEG_LAT
-    vertical = h_m >= w_m
-    short = min(w_m, h_m) / 2 - margin_m
-    long = max(w_m, h_m)
-    base_R = max(short, 3)
-    base_L = max(long - 2 * base_R, 5)
-
-    speed_ms = 1000.0 / (pace_min_per_km * 60.0)
-
-    # ====== 生成一次标准跑道 ======
-    R = base_R * random.uniform(0.8, 1.0)
-    L = max(long - 2 * R, 5)
-    coords, lap_dist = generate_track(bounds, R, L, track_points, vertical, ellipse_ratio, corner_cut=1.5)
-    step_dist = lap_dist / track_points
-    point_interval = lap_dist / speed_ms / track_points
-
-    per_lat_d, per_lng_d = _deg_per_m(center_lat)
-
-    info = {
-        "pace_min_per_km": pace_min_per_km,
-        "speed_ms": speed_ms,
-        "base_R": base_R,
-        "base_L": base_L,
-        "margin_m": margin_m,
-        "duration": duration,
-        "lateral_offset_m": lateral_offset_m,
-        "R": R,
-        "L": L,
-        "lap_dist": lap_dist,
+    g = pace_geometry(config)
+    outline, distances = _pace_outline(g)
+    duration = g["duration"]
+    yield None, {
+        "pace_min_per_km": g["pace_min_per_km"], "speed_ms": g["speed_ms"],
+        "base_R": g["base_R"], "base_L": g["base_L"], "margin_m": g["margin_m"],
+        "duration": duration, "lateral_offset_m": g["lateral_offset_m"],
+        "R": g["base_R"], "L": g["base_L"], "lap_dist": distances[-1],
     }
 
-    yield None, info  # 第一个 yield 返回元数据
-
-    # ====== 状态变量 ======
-    current_offset = 0.0       # 横向偏移 (m)
-    spiral_lat_offset = 0.0    # 螺旋累进 — 纬度方向 (m)
-    spiral_lng_offset = 0.0    # 螺旋累进 — 经度方向 (m)
-    spiral_step = 0.15         # 每圈螺旋步长 (m)
-    drift_sigma = lateral_offset_m / 5
-    # 渐变配速：模拟真实跑步中先慢后快或波浪式变速
-    pace_factor = 1.0          # 当前配速系数
-    pace_drift = 0.015         # 每圈配速漂移量
-
+    clock = asyncio.get_running_loop().time
+    started = clock()
+    speed = g["speed_ms"]
+    target_distance = duration * speed
+    # 调制累计用时，起终点的调制量都是零，瞬时配速最多偏离约 6%。
+    rate = math.tau * max(1, round(duration / 55)) / duration
+    phase = random.uniform(0, math.tau)
     tick = 0
     total_dist = 0.0
-    t_start = time.time()
-    t_end = t_start + duration
-    total = track_points
-    i = 0
-    lap_count = 0
+    previous = None
+    previous_gps = None
+    last_due = 0.0
 
-    while time.time() < t_end:
+    for _, position, gps in pace_samples(g, outline, distances):
+        if stop_event.is_set():
+            break
+        step = math.dist(previous, position) if previous is not None else 0.0
+        if total_dist + step >= target_distance:
+            fraction = (target_distance - total_dist) / step
+            position = tuple(a + (b - a) * fraction for a, b in zip(previous, position))
+            gps = tuple(a + (b - a) * fraction for a, b in zip(previous_gps, gps))
+            step = target_distance - total_dist
+            due = duration
+        else:
+            nominal = (total_dist + step) / speed
+            due = nominal + 0.06 / rate * (math.sin(rate * nominal + phase) - math.sin(phase))
+
+        delay = started + due - clock()
+        if delay > 0:
+            try:
+                await asyncio.wait_for(stop_event.wait(), delay)
+                break
+            except asyncio.TimeoutError:
+                pass
+        elif due < duration and clock() >= started + duration:
+            break
         if stop_event.is_set():
             break
 
-        if i == 0 and tick > 0:
-            # 每圈开始
-            lap_count += 1
-            # 横向偏移随机游走
-            current_offset += random.gauss(0, drift_sigma)
-            current_offset = max(-lateral_offset_m, min(lateral_offset_m, current_offset))
-            # 随机螺旋累进（步长和方向有微小随机）
-            spiral_step_rnd = spiral_step * random.uniform(0.5, 1.5)
-            if vertical:
-                spiral_lng_offset += spiral_step_rnd
-            else:
-                spiral_lat_offset += spiral_step_rnd
-            # 渐变配速：每圈缓慢漂移，模拟先加速后减速
-            pace_factor += random.gauss(0, pace_drift)
-            pace_factor = max(0.82, min(1.18, pace_factor))
-            # 首圈结束后：制造更明显的起点交叉（蝴蝶结）
-            if lap_count == 1:
-                current_offset += random.choice([-1, 1]) * random.uniform(3, 5)
-            # 偶尔大幅换方向
-            if random.random() < 0.05:
-                current_offset *= -1
-
-        pt = coords[i]
-
-        # 横向偏移 + 螺旋累进
-        if vertical:
-            shifted_lat = pt["lat"] + spiral_lat_offset * per_lat_d
-            shifted_lng = pt["lng"] + (current_offset + spiral_lng_offset) * per_lng_d
-        else:
-            shifted_lat = pt["lat"] + (current_offset + spiral_lat_offset) * per_lat_d
-            shifted_lng = pt["lng"] + spiral_lng_offset * per_lng_d
-
-        lat, lng = apply_jitter(shifted_lat, shifted_lng, jitter_meters)
+        lat, lng = _pace_lat_lng(g, position[0] + gps[0], position[1] + gps[1])
         tick += 1
-        total_dist += step_dist
-        i = (i + 1) % total
+        total_dist += step
+        yield (lat, lng, tick, total_dist, step, due - last_due), None
+        if due == duration:
+            break
+        last_due = due
+        previous, previous_gps = position, gps
 
-        # 变速配速：趋势 + 微小抖动
-        pace_now = pace_factor * random.uniform(0.93, 1.07)
-        yield (lat, lng, tick, total_dist, step_dist, point_interval * pace_now), None
-
-        await asyncio.sleep(point_interval * pace_now)
-
-        pt = coords[i]
-        lat, lng = apply_jitter(pt["lat"], pt["lng"], jitter_meters)
-        tick += 1
-        total_dist += step_dist
-        i = (i + 1) % total
-
-        yield (lat, lng, tick, total_dist, step_dist, point_interval), None
-
-        await asyncio.sleep(point_interval)
-
-    # 最终状态
-    elapsed = time.time() - t_start
-    yield None, {"done": True, "tick": tick, "total_dist": total_dist, "elapsed": elapsed}
+    yield None, {"done": True, "tick": tick, "total_dist": total_dist, "elapsed": clock() - started}
 
 
 # ==================== 随机游走 (random_walk) ====================
