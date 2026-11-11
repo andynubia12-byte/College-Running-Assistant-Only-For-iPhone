@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+  <title>GeoPilot</title>
+  <rect width="1024" height="1024" fill="#123D3A"/>
+  <path d="M 736,280 595,730 495,529 294,429 Z"
+        fill="#F5F4E7" stroke="#F5F4E7" stroke-width="24" stroke-linejoin="round"/>
+</svg>
